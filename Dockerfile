@@ -1,8 +1,8 @@
-# Usa una imagen oficial de Node.js con Debian Bullseye
 FROM node:18-bullseye
 
-# Instala dependencias necesarias para Puppeteer/Chromium
+# Instala Chromium y dependencias necesarias
 RUN apt-get update && apt-get install -y \
+    chromium \
     wget \
     ca-certificates \
     fonts-liberation \
@@ -28,14 +28,8 @@ RUN apt-get update && apt-get install -y \
     libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Define directorio de trabajo
 WORKDIR /app
-
-# Copia el código del bot
 COPY . .
-
-# Instala dependencias
 RUN npm install
 
-# Comando de inicio
 CMD ["npm", "start"]
