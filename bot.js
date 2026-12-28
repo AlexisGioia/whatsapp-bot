@@ -1,15 +1,22 @@
-// whatsapp-web.js es CommonJS: se importa como default y se desestructura,
-// porque Node 22 no expone LocalAuth como export nombrado.
 import whatsappWeb from 'whatsapp-web.js';
 import qrcode from 'qrcode-terminal';
 import QRCode from 'qrcode';
 import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 
 // Configuracion por variables de entorno (Railway > Variables)
 const PORT = Number(process.env.PORT) || 3000;
 const API_KEY = (process.env.API_KEY || '').trim();
 const AUTH_PATH = process.env.AUTH_PATH || './.wwebjs_auth';
 const CHROME_PATH = process.env.CHROME_PATH || '/usr/bin/chromium';
+const INBOX_FILE = process.env.INBOX_FILE ||
+  path.join(path.dirname(AUTH_PATH), 'inbox.json');
+
+const INBOX_LIMIT = 100;        // entrantes guardados en memoria/archivo
+const INBOX_MAX_RETURN = 3;     // entrantes devueltos por GET /inbox (caben en MyOS)
+const INBOX_BODY_MAX = 240;     // recorte del cuerpo devuelto en /inbox
+const SEND_BODY_MAX = 4000;     // largo maximo de un mensaje saliente
 
 if (!API_KEY) {
   console.error('Falta la variable de entorno API_KEY');
@@ -18,67 +25,85 @@ if (!API_KEY) {
 
 const { Client, LocalAuth } = whatsappWeb;
 
-const INBOX_LIMIT = 100;        // entrantes guardados en memoria
-const INBOX_MAX_RETURN = 3;     // entrantes devueltos por GET /inbox (caben en MyOS)
-const INBOX_BODY_MAX = 240;     // recorte del cuerpo devuelto en /inbox
-const SEND_BODY_MAX = 4000;     // largo maximo de un mensaje saliente
-
-const client = new Client({
-  authStrategy: new LocalAuth({ dataPath: AUTH_PATH }),
-  puppeteer: {
-    executablePath: CHROME_PATH,
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu'
-    ]
-  }
-});
-
-let currentQR = null;
+let client = null;
+let starting = false;
+let restartTimer = null;
 let ready = false;
+let currentQR = null;
 let nextIncomingId = 1;
 const inbox = [];
 
-client.on('qr', (qr) => {
-  currentQR = qr;
-  console.log('Nuevo QR recibido');
-  qrcode.generate(qr, { small: true });
-});
+// --- Cola de entrantes persistida junto a la sesion (si hay volumen) ---
 
-client.on('authenticated', () => {
-  currentQR = null;
-  console.log('Sesion autenticada');
-});
+function loadInbox() {
+  try {
+    const data = JSON.parse(fs.readFileSync(INBOX_FILE, 'utf8'));
+    if (!Array.isArray(data)) return;
+    for (const item of data) {
+      if (!item || typeof item.body !== 'string' || !item.sender) continue;
+      inbox.push({
+        id: nextIncomingId++,
+        body: item.body.slice(0, INBOX_BODY_MAX),
+        sender: String(item.sender),
+        timestamp: Number(item.timestamp) || Math.floor(Date.now() / 1000)
+      });
+    }
+    if (inbox.length > INBOX_LIMIT) inbox.splice(0, inbox.length - INBOX_LIMIT);
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.warn('No se pudo cargar la cola de entrantes:', error.message);
+    }
+  }
+}
 
-client.on('auth_failure', (message) => {
-  ready = false;
-  console.error('Fallo de autenticacion:', message);
-});
+function saveInbox() {
+  try {
+    fs.writeFileSync(INBOX_FILE, JSON.stringify(inbox));
+  } catch (error) {
+    // Sin volumen persistente: la cola queda solo en memoria.
+  }
+}
 
-client.on('ready', () => {
-  ready = true;
-  currentQR = null;
-  console.log('Bot listo y conectado a WhatsApp');
-});
+loadInbox();
 
-client.on('disconnected', (reason) => {
-  ready = false;
-  console.warn('Bot desconectado:', reason);
-});
+// --- Resolucion del remitente ---
 
-// Los mensajes que llegan de WhatsApp se guardan en una cola en memoria.
-// MyOS los recoge con GET /inbox y los confirma con POST /delete_in.
-client.on('message', (message) => {
+// WhatsApp identifica cada vez mas a los remitentes con un "LID" (@lid), no
+// con el telefono. Se resuelve al numero real (PN) para que MyOS no cree
+// contactos distintos para la misma persona.
+async function resolveSender(instance, message, from) {
+  if (from.endsWith('@lid')) {
+    try {
+      const rows = await instance.getContactLidAndPhone([from]);
+      const pn = rows && rows[0] && rows[0].pn;
+      if (pn) {
+        const digits = String(pn).replace(/@.*$/, '').replace(/\D/g, '');
+        if (digits.length >= 6) return digits;
+      }
+    } catch (error) {
+      // Se intenta con el contacto mas abajo.
+    }
+  }
+  try {
+    const contact = await message.getContact();
+    if (contact && contact.number && /^\d{6,}$/.test(String(contact.number))) {
+      return String(contact.number);
+    }
+  } catch (error) {
+    // Sin contacto: respaldo con el identificador.
+  }
+  return from.replace(/@(c\.us|g\.us|lid|s\.whatsapp\.net)$/i, '').replace(/\D/g, '');
+}
+
+async function handleIncoming(instance, message) {
   try {
     if (!message || message.fromMe) return;
     const from = String(message.from || '');
-    if (!from || from === 'status@broadcast') return;
+    if (!from || from === 'status@broadcast' || from.endsWith('@g.us')) return;
     const body = String(message.body || '').trim();
     if (!body) return;
-    const sender = from.replace(/@(c\.us|g\.us)$/i, '');
+    const sender = await resolveSender(instance, message, from);
+    if (!sender) return;
     inbox.push({
       id: nextIncomingId++,
       body: body.slice(0, INBOX_BODY_MAX),
@@ -86,15 +111,140 @@ client.on('message', (message) => {
       timestamp: Math.floor(Date.now() / 1000)
     });
     if (inbox.length > INBOX_LIMIT) inbox.splice(0, inbox.length - INBOX_LIMIT);
+    saveInbox();
     console.log(`Entrante de ${sender}: ${body.slice(0, 80)}`);
   } catch (error) {
     console.error('Error procesando entrante:', error.message);
   }
+}
+
+// --- Cliente de WhatsApp con recuperacion ante fallos ---
+
+function attachClientHandlers(instance) {
+  instance.on('qr', (qr) => {
+    currentQR = qr;
+    console.log('Nuevo QR recibido');
+    qrcode.generate(qr, { small: true });
+  });
+
+  instance.on('authenticated', () => {
+    currentQR = null;
+    console.log('Sesion autenticada');
+  });
+
+  instance.on('auth_failure', (message) => {
+    ready = false;
+    console.error('Fallo de autenticacion:', message);
+  });
+
+  instance.on('ready', () => {
+    ready = true;
+    currentQR = null;
+    console.log('Bot listo y conectado a WhatsApp');
+  });
+
+  instance.on('disconnected', (reason) => {
+    ready = false;
+    currentQR = null;
+    console.warn('Bot desconectado:', reason);
+    scheduleRestart(5000, 'desconectado');
+  });
+
+  // Los mensajes que llegan de WhatsApp se guardan en la cola de entrantes.
+  // MyOS los recoge con GET /inbox y los confirma con POST /delete_in.
+  instance.on('message', (message) => {
+    void handleIncoming(instance, message);
+  });
+}
+
+async function destroyInstance(instance) {
+  if (!instance) return;
+  try {
+    await Promise.race([
+      instance.destroy(),
+      new Promise((resolve) => setTimeout(resolve, 8000))
+    ]);
+  } catch (error) {
+    // El navegador ya estaba caido.
+  }
+}
+
+function scheduleRestart(delayMs, reason) {
+  if (restartTimer) return;
+  console.warn(`Reiniciando cliente en ${Math.round(delayMs / 1000)} s (${reason})`);
+  restartTimer = setTimeout(async () => {
+    restartTimer = null;
+    const old = client;
+    client = null;
+    ready = false;
+    currentQR = null;
+    await destroyInstance(old);
+    void startClient();
+  }, delayMs);
+}
+
+async function startClient() {
+  if (starting || client) return;
+  starting = true;
+  const instance = new Client({
+    authStrategy: new LocalAuth({ dataPath: AUTH_PATH }),
+    puppeteer: {
+      executablePath: CHROME_PATH,
+      headless: true,
+      timeout: 60000,
+      protocolTimeout: 180000,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding'
+      ]
+    }
+  });
+  attachClientHandlers(instance);
+  try {
+    console.log('Iniciando cliente de WhatsApp...');
+    await instance.initialize();
+  } catch (error) {
+    console.error('No se pudo iniciar WhatsApp:',
+      error && error.message ? error.message : error);
+    ready = false;
+    currentQR = null;
+    starting = false;
+    await destroyInstance(instance);
+    scheduleRestart(10000, 'fallo al iniciar');
+    return;
+  }
+  client = instance;
+  starting = false;
+}
+
+// Errores internos de whatsapp-web.js/puppeteer (por ejemplo el timeout de
+// inject al recargar la pagina) no deben tumbar el contenedor.
+process.on('unhandledRejection', (reason) => {
+  const text = reason && reason.message ? reason.message : String(reason);
+  console.error('Rechazo no manejado:', text);
+  if (/inject|Waiting failed|Target closed|Session closed|Protocol error/i.test(text)) {
+    scheduleRestart(3000, 'error interno de WhatsApp Web');
+  }
 });
 
-client.initialize().catch((error) => {
-  console.error('No se pudo iniciar WhatsApp:', error.message);
+process.on('uncaughtException', (error) => {
+  console.error('Excepcion no capturada:',
+    error && error.stack ? error.stack : error);
+  if (/inject|Waiting failed|Target closed|Session closed|Protocol error/i.test(
+    String(error && error.message ? error.message : error))) {
+    scheduleRestart(3000, 'excepcion de WhatsApp Web');
+  }
 });
+
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+
+// --- Servidor Express ---
 
 const app = express();
 app.disable('x-powered-by');
@@ -133,7 +283,12 @@ app.get('/', (req, res) => {
 });
 
 app.get('/health', (req, res) => {
-  res.json({ ok: true, ready, hasQr: Boolean(currentQR), pendingIncoming: inbox.length });
+  res.json({
+    ok: true,
+    ready,
+    hasQr: Boolean(currentQR),
+    pendingIncoming: inbox.length
+  });
 });
 
 // Pagina para vincular WhatsApp: /qr?key=API_KEY
@@ -145,11 +300,13 @@ app.get('/qr', async (req, res) => {
     return res.type('text/html').send('<h1>Bot conectado a WhatsApp</h1>');
   }
   if (!currentQR) {
-    return res.type('text/html').send('<h1>Sin QR disponible todavia</h1><p>Recarga en unos segundos.</p>');
+    return res.type('text/html').send(
+      '<h1>Sin QR disponible todavia</h1><p>Recarga en unos segundos.</p>');
   }
   try {
     const qrImage = await QRCode.toDataURL(currentQR);
-    res.type('text/html').send(`<h1>Escanea este QR</h1><img src="${qrImage}" alt="QR WhatsApp" />`);
+    res.type('text/html').send(
+      `<h1>Escanea este QR</h1><img src="${qrImage}" alt="QR WhatsApp" />`);
   } catch (error) {
     res.status(500).type('text/plain').send('No se pudo generar el QR');
   }
@@ -168,7 +325,7 @@ app.post('/send', requireKey, async (req, res) => {
   if (digits.length < 6 || digits.length > 15) {
     return res.status(400).json({ error: 'recipient invalido' });
   }
-  if (!ready) {
+  if (!ready || !client) {
     return res.status(503).json({ error: 'WhatsApp no conectado (abre /qr)' });
   }
   try {
@@ -199,11 +356,13 @@ app.post('/delete_in', requireKey, (req, res) => {
   const index = inbox.findIndex((message) => message.id === id);
   if (index < 0) return res.json({ ok: true, removed: false });
   inbox.splice(index, 1);
+  saveInbox();
   res.json({ ok: true, removed: true });
 });
 
 app.post('/inbox/clear', requireKey, (req, res) => {
   inbox.length = 0;
+  saveInbox();
   res.json({ ok: true });
 });
 
@@ -224,9 +383,13 @@ const server = app.listen(PORT, '0.0.0.0', () => {
 async function shutdown(signal) {
   console.log(`Cerrando (${signal})...`);
   server.close();
-  try { await client.destroy(); } catch (error) { /* sin sesion activa */ }
+  try {
+    if (restartTimer) clearTimeout(restartTimer);
+    if (client) await destroyInstance(client);
+  } catch (error) {
+    // sin sesion activa
+  }
   process.exit(0);
 }
 
-process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
-process.on('SIGINT', () => { void shutdown('SIGINT'); });
+void startClient();
