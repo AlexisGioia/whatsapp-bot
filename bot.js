@@ -1,4 +1,6 @@
-import { Client, LocalAuth } from 'whatsapp-web.js';
+// whatsapp-web.js es CommonJS: se importa como default y se desestructura,
+// porque Node 22 no expone LocalAuth como export nombrado.
+import whatsappWeb from 'whatsapp-web.js';
 import qrcode from 'qrcode-terminal';
 import QRCode from 'qrcode';
 import express from 'express';
@@ -13,6 +15,8 @@ if (!API_KEY) {
   console.error('Falta la variable de entorno API_KEY');
   process.exit(1);
 }
+
+const { Client, LocalAuth } = whatsappWeb;
 
 const INBOX_LIMIT = 100;        // entrantes guardados en memoria
 const INBOX_MAX_RETURN = 3;     // entrantes devueltos por GET /inbox (caben en MyOS)
