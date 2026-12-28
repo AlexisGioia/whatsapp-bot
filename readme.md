@@ -47,8 +47,14 @@ Si Railway reinicia sin volumen persistente, hay que volver a escanear el QR.
 La clave se envia en `x-api-key: API_KEY` o `Authorization: Bearer API_KEY`.
 
 Notas:
-- Los entrantes se guardan en memoria (maximo 100); si Railway se reinicia antes
-  de que MyOS los lea, se pierden.
+- Remitentes `@lid`: el bot los resuelve al telefono real
+  (`getContactLidAndPhone`/`getContact`) antes de guardarlos, para que MyOS no
+  cree contactos duplicados. Los grupos y `status@broadcast` se ignoran.
+- Los entrantes se guardan en memoria (maximo 100) y en `INBOX_FILE` (por
+  defecto `inbox.json` junto a `AUTH_PATH`), de modo que sobreviven reinicios si
+  `AUTH_PATH` esta en un volumen.
+- Errores internos de whatsapp-web.js/puppeteer se registran sin tumbar el
+  proceso; si el fallo es de WhatsApp Web, el cliente se destruye y recrea.
 - `GET /inbox` devuelve como maximo 3 mensajes con el cuerpo recortado a 240
   caracteres para que la respuesta siempre quepa en el bufer de 4 KiB de MyOS.
 - No subir `.wwebjs_auth/` al repositorio: contiene la sesion de WhatsApp.
