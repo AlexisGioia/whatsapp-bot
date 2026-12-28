@@ -1,4 +1,4 @@
-FROM node:20-bullseye
+FROM node:22-bookworm
 
 # Chromium y dependencias que necesita puppeteer / whatsapp-web.js
 RUN apt-get update && apt-get install -y \
