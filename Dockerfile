@@ -1,9 +1,8 @@
-FROM node:22-bookworm
+FROM node:20-bullseye
 
-# Instala Chromium y dependencias necesarias
+# Chromium y dependencias que necesita puppeteer / whatsapp-web.js
 RUN apt-get update && apt-get install -y \
     chromium \
-    wget \
     ca-certificates \
     fonts-liberation \
     libasound2 \
@@ -28,8 +27,13 @@ RUN apt-get update && apt-get install -y \
     libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
 
+ENV NODE_ENV=production
+ENV CHROME_PATH=/usr/bin/chromium
 WORKDIR /app
-COPY . .
-RUN npm install
 
+COPY package.json ./
+RUN npm install --omit=dev
+COPY bot.js ./
+
+EXPOSE 3000
 CMD ["npm", "start"]
