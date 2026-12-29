@@ -32,6 +32,32 @@ let ready = false;
 let currentQR = null;
 let nextIncomingId = 1;
 const inbox = [];
+// IDs de los mensajes que envia la propia API (/send), para no reingresarlos
+// cuando llegan por message_create (la cuenta vinculada tambien ve sus propios
+// envios). recentSends cubre la carrera entre sendMessage() y message_create.
+const sentIds = new Set();
+const recentSends = [];
+
+function rememberSend(digits, body) {
+  const now = Date.now();
+  recentSends.push({ digits, body: body.trim(), at: now });
+  while (recentSends.length > 20 || (recentSends.length &&
+         now - recentSends[0].at > 60000)) recentSends.shift();
+}
+
+function consumeRecentSend(digits, body) {
+  const now = Date.now();
+  const text = body.trim();
+  for (let i = recentSends.length - 1; i >= 0; i--) {
+    const item = recentSends[i];
+    if (now - item.at > 30000) continue;
+    if (item.digits === digits && item.body === text) {
+      recentSends.splice(i, 1);
+      return true;
+    }
+  }
+  return false;
+}
 
 // --- Cola de entrantes persistida junto a la sesion (si hay volumen) ---
 
@@ -45,6 +71,7 @@ function loadInbox() {
         id: nextIncomingId++,
         body: item.body.slice(0, INBOX_BODY_MAX),
         sender: String(item.sender),
+        outgoing: item.outgoing === true,
         timestamp: Number(item.timestamp) || Math.floor(Date.now() / 1000)
       });
     }
@@ -95,6 +122,19 @@ async function resolveSender(instance, message, from) {
   return from.replace(/@(c\.us|g\.us|lid|s\.whatsapp\.net)$/i, '').replace(/\D/g, '');
 }
 
+function pushIncoming(sender, body, outgoing = false) {
+  inbox.push({
+    id: nextIncomingId++,
+    body: body.slice(0, INBOX_BODY_MAX),
+    sender,
+    outgoing: Boolean(outgoing),
+    timestamp: Math.floor(Date.now() / 1000)
+  });
+  if (inbox.length > INBOX_LIMIT) inbox.splice(0, inbox.length - INBOX_LIMIT);
+  saveInbox();
+  console.log(`${outgoing ? 'Saliente' : 'Entrante'} ${outgoing ? 'para' : 'de'} ${sender}: ${body.slice(0, 80)}`);
+}
+
 async function handleIncoming(instance, message) {
   try {
     if (!message || message.fromMe) return;
@@ -104,17 +144,45 @@ async function handleIncoming(instance, message) {
     if (!body) return;
     const sender = await resolveSender(instance, message, from);
     if (!sender) return;
-    inbox.push({
-      id: nextIncomingId++,
-      body: body.slice(0, INBOX_BODY_MAX),
-      sender,
-      timestamp: Math.floor(Date.now() / 1000)
-    });
-    if (inbox.length > INBOX_LIMIT) inbox.splice(0, inbox.length - INBOX_LIMIT);
-    saveInbox();
-    console.log(`Entrante de ${sender}: ${body.slice(0, 80)}`);
+    pushIncoming(sender, body);
   } catch (error) {
     console.error('Error procesando entrante:', error.message);
+  }
+}
+
+// Mensajes escritos por el dueno de la cuenta desde su telefono u otro
+// dispositivo vinculado (whatsapp-web.js los entrega como message_create con
+// fromMe=true). Se registran como salientes (outgoing=true) en el chat del
+// destinatario para que MyOS los muestre igual que los enviados desde el
+// ESP32; los que envia la propia API (/send) se descartan por ID o por el
+// registro temporal de envios.
+async function handleOwnMessage(instance, message) {
+  try {
+    if (!message || !message.fromMe) return;
+    const id = message.id && message.id._serialized ? message.id._serialized : '';
+    if (id && sentIds.has(id)) {
+      sentIds.delete(id);
+      return;
+    }
+    const from = String(message.from || '');
+    const to = String(message.to || '');
+    if (!from || !to) return;
+    if (to === 'status@broadcast' || to.endsWith('@g.us') ||
+        to.endsWith('@broadcast') || to.endsWith('@newsletter')) return;
+    const body = String(message.body || '').trim();
+    if (!body) return;
+    const digits = to.replace(/@(c\.us|lid|s\.whatsapp\.net)$/i, '')
+      .replace(/\D/g, '');
+    if (!digits) return;
+    if (consumeRecentSend(digits, body)) return;
+    // Para chats individuales el destinatario ya es el numero real; solo los
+    // @lid necesitan resolverse a telefono.
+    const sender = to.endsWith('@lid') ?
+      await resolveSender(instance, message, to) : digits;
+    if (!sender) return;
+    pushIncoming(sender, body, true);
+  } catch (error) {
+    console.error('Error procesando mensaje propio:', error.message);
   }
 }
 
@@ -154,6 +222,10 @@ function attachClientHandlers(instance) {
   // MyOS los recoge con GET /inbox y los confirma con POST /delete_in.
   instance.on('message', (message) => {
     void handleIncoming(instance, message);
+  });
+  // Mensajes enviados desde el propio telefono (cuenta vinculada).
+  instance.on('message_create', (message) => {
+    void handleOwnMessage(instance, message);
   });
 }
 
@@ -333,8 +405,14 @@ app.post('/send', requireKey, async (req, res) => {
     if (!numberId) {
       return res.status(404).json({ error: 'Numero no registrado en WhatsApp' });
     }
+    rememberSend(digits, body);
     const sent = await client.sendMessage(numberId._serialized, body);
-    res.json({ ok: true, id: sent && sent.id ? sent.id._serialized : null });
+    const sentId = sent && sent.id ? sent.id._serialized : null;
+    if (sentId) {
+      sentIds.add(sentId);
+      if (sentIds.size > 200) sentIds.delete(sentIds.values().next().value);
+    }
+    res.json({ ok: true, id: sentId });
   } catch (error) {
     console.error('Error enviando:', error.message);
     res.status(500).json({ error: 'No se pudo enviar el mensaje' });
